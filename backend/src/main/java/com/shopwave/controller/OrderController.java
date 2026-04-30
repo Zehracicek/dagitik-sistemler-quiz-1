@@ -32,11 +32,24 @@ public class OrderController {
         return orderService.getByCustomer(customerId);
     }
 
+    /**
+     * LAB-5: X-Idempotency-Key ve X-Request-Id header desteği.
+     *
+     * X-Idempotency-Key: İstemci tarafından üretilen tekil anahtar.
+     *   Aynı key ile gelen ikinci istek, iş mantığı tekrar çalıştırılmadan
+     *   ilk yanıtı döner (idempotent davranış).
+     *
+     * X-Request-Id: Her istek için benzersiz izleme kimliği.
+     *   Belirtilmezse servis katmanı otomatik üretir.
+     *   Tüm log satırlarında görünür → distributed tracing zemini hazırlanır.
+     */
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public OrderDto place(@Valid @RequestBody PlaceOrderRequest req) {
-        // TODO LAB-5: X-Idempotency-Key header'ını oku ve OrderService'e ilet
-        return orderService.placeOrder(req);
+    public OrderDto place(
+            @Valid @RequestBody PlaceOrderRequest req,
+            @RequestHeader(value = "X-Idempotency-Key", required = false) String idempotencyKey,
+            @RequestHeader(value = "X-Request-Id",       required = false) String requestId) {
+        return orderService.placeOrder(req, idempotencyKey, requestId);
     }
 
     @PostMapping("/{id}/confirm")

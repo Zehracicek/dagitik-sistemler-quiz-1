@@ -19,6 +19,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 
@@ -51,6 +52,7 @@ public class OrderService {
     private final ProductRepository  productRepository;
     private final InventoryService   inventoryService;
     private final AuditService       auditService;
+    private final IdempotencyStore   idempotencyStore;
 
     // ─── Chaos / Latency ──────────────────────────────────────
     /** Yapay gecikme tabanı (ms). application.properties ile override edilebilir. */
@@ -116,7 +118,33 @@ public class OrderService {
      */
     @Transactional
     public OrderDto placeOrder(PlaceOrderRequest req) {
-        // TODO LAB-5: X-Idempotency-Key kontrolü
+        return placeOrder(req, null, null);
+    }
+
+    /**
+     * Sipariş ver — idempotency key ve request-id ile.
+     *
+     * @param req             Sipariş talebi
+     * @param idempotencyKey  X-Idempotency-Key header değeri (null olabilir)
+     * @param requestId       X-Request-Id header değeri (null olabilir)
+     */
+    @Transactional
+    public OrderDto placeOrder(PlaceOrderRequest req, String idempotencyKey, String requestId) {
+        // LAB-5: X-Idempotency-Key kontrolü
+        // Aynı key ile gelen ikinci istekte saklanan sonucu dön, siparişi tekrar oluşturma.
+        Optional<OrderDto> cached = idempotencyStore.get(idempotencyKey);
+        if (cached.isPresent()) {
+            log.info("[idempotency] Duplicate request detected key={} requestId={} — returning cached result",
+                    idempotencyKey, requestId);
+            return cached.get();
+        }
+
+        // LAB-5: X-Request-Id — her islek için benzersiz id log'lara yaz
+        String effectiveRequestId = (requestId != null && !requestId.isBlank())
+                ? requestId
+                : java.util.UUID.randomUUID().toString();
+        log.info("[request] Processing order requestId={} idempotencyKey={}",
+                effectiveRequestId, idempotencyKey);
 
         // LAB-2: Chaos delay — yapay gecikme + jitter enjekte et
         injectLatency();
@@ -175,12 +203,18 @@ public class OrderService {
 
         auditService.log("ORDER_PLACED", "Order", order.getId(),
                 "ref=" + order.getOrderRef() + " total=" + order.getTotalAmount()
-                + " items=" + order.getItems().size());
+                + " items=" + order.getItems().size()
+                + " requestId=" + effectiveRequestId);
 
-        log.info("Order placed ref={} customerId={} total={}",
-                order.getOrderRef(), customer.getId(), order.getTotalAmount());
+        log.info("Order placed ref={} customerId={} total={} requestId={}",
+                order.getOrderRef(), customer.getId(), order.getTotalAmount(), effectiveRequestId);
 
-        return toDto(order);
+        OrderDto result = toDto(order);
+
+        // LAB-5: Sonucu idempotency store'a kaydet
+        idempotencyStore.put(idempotencyKey, result);
+
+        return result;
     }
 
     /** Siparişi onayla (ödeme alındı). */
