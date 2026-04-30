@@ -7,6 +7,7 @@ import com.shopwave.dto.OrderDto.OrderItemDto;
 import com.shopwave.dto.PlaceOrderRequest;
 import com.shopwave.exception.InvalidOrderStateException;
 import com.shopwave.exception.NotFoundException;
+import com.shopwave.exception.OrderTimeoutException;
 import com.shopwave.repository.CustomerRepository;
 import com.shopwave.repository.OrderRepository;
 import com.shopwave.repository.ProductRepository;
@@ -64,6 +65,23 @@ public class OrderService {
     @Value("${shopwave.chaos.latency.enabled:true}")
     private boolean latencyEnabled;
 
+    // ─── Timeout / Deadline ───────────────────────────────────
+    /**
+     * placeOrder() için toplam deadline butçesi (ms).
+     * Bu süreyi aşan sipariş işlemi iptal edilerek OrderTimeoutException fırlatılır.
+     * Varsayılan: 5000ms (5 saniye)
+     */
+    @Value("${shopwave.timeout.place-order-ms:5000}")
+    private long placeOrderTimeoutMs;
+
+    /**
+     * InventoryService.reserve() için ayrılan maksimum süre (ms).
+     * Her ürün kaleminin reserve() çağrısı bu limit ile kontrol edilir.
+     * Varsayılan: 1000ms (1 saniye)
+     */
+    @Value("${shopwave.timeout.reserve-ms:1000}")
+    private long reserveTimeoutMs;
+
     private static final Random RANDOM = new Random();
 
     // ─── Queries ──────────────────────────────────────────────
@@ -99,10 +117,12 @@ public class OrderService {
     @Transactional
     public OrderDto placeOrder(PlaceOrderRequest req) {
         // TODO LAB-5: X-Idempotency-Key kontrolü
-        // TODO LAB-4: Timeout deadline — bu metot X ms'den uzun sürerse TimeoutException fırlat
 
         // LAB-2: Chaos delay — yapay gecikme + jitter enjekte et
         injectLatency();
+
+        // LAB-4: Deadline — bu metodun toplam çalışma süresi
+        long deadline = System.currentTimeMillis() + placeOrderTimeoutMs;
 
         Customer customer = customerRepository.findById(req.getCustomerId())
                 .orElseThrow(() -> new NotFoundException("Customer not found: " + req.getCustomerId()));
@@ -117,6 +137,9 @@ public class OrderService {
 
         // Her sipariş kalemi için: ürünü bul, stok rezerve et, item ekle
         for (PlaceOrderRequest.OrderItemRequest itemReq : req.getItems()) {
+            // LAB-4: Stok rezervasyonuna girilmeden once kalan zamanı kontrol et
+            checkDeadline(deadline, "reserve@productId=" + itemReq.getProductId());
+
             Product product = productRepository.findByIdWithLock(itemReq.getProductId())
                     .orElseThrow(() -> new NotFoundException("Product not found: " + itemReq.getProductId()));
 
@@ -124,9 +147,16 @@ public class OrderService {
                 throw new IllegalArgumentException("Product is not active: " + product.getSku());
             }
 
+            // LAB-4: reserve() çağrısı için kalan büti̧e hesapla
+            long reserveDeadline = Math.min(deadline,
+                    System.currentTimeMillis() + reserveTimeoutMs);
+
             // InventoryService.reserve() bu transaction'a katılır.
             // Dağıtık mimaride bu satır HTTP çağrısına dönüşecek → atomiklik bozulacak.
             inventoryService.reserve(product.getId(), itemReq.getQuantity());
+
+            // LAB-4: reserve() sonrası deadline kontrolü
+            checkDeadline(reserveDeadline, "post-reserve@productId=" + product.getId());
 
             OrderItem item = OrderItem.builder()
                     .order(order)
@@ -136,6 +166,9 @@ public class OrderService {
                     .build();
             order.getItems().add(item);
         }
+
+        // LAB-4: Kaydetmeden önce son deadline kontrolü
+        checkDeadline(deadline, "pre-save");
 
         order.recalculateTotal();
         orderRepository.save(order);
@@ -211,6 +244,24 @@ public class OrderService {
     }
 
     // ─── Helpers ──────────────────────────────────────────────
+
+    /**
+     * LAB-4: Deadline kontrolü.
+     * Eğer mevcut zaman deadline'ı astıysa OrderTimeoutException fırlatır.
+     *
+     * @param deadlineMs  System.currentTimeMillis() cinsinden deadline
+     * @param checkpoint  Hangi noktanın kontrol edildiği (loglama için)
+     */
+    private void checkDeadline(long deadlineMs, String checkpoint) {
+        long now = System.currentTimeMillis();
+        if (now > deadlineMs) {
+            long overrunMs = now - deadlineMs;
+            log.warn("[timeout] Deadline exceeded at [{}] overrun={}ms", checkpoint, overrunMs);
+            throw new OrderTimeoutException(
+                    "placeOrder deadline aşıldı [%s]: %dms gecikme".formatted(checkpoint, overrunMs));
+        }
+        log.debug("[timeout] Deadline OK at [{}], remaining={}ms", checkpoint, deadlineMs - now);
+    }
 
     /**
      * LAB-2: Yapay gecikme + jitter enjeksiyonu.

@@ -29,6 +29,12 @@ public class GlobalExceptionHandler {
         return problem(HttpStatus.UNPROCESSABLE_ENTITY, ex.getMessage());
     }
 
+    // LAB-4: Timeout / Deadline
+    @ExceptionHandler(OrderTimeoutException.class)
+    public ProblemDetail handleTimeout(OrderTimeoutException ex) {
+        return problem(HttpStatus.REQUEST_TIMEOUT, ex.getMessage());
+    }
+
     @ExceptionHandler(IllegalArgumentException.class)
     public ProblemDetail handleBadArg(IllegalArgumentException ex) {
         return problem(HttpStatus.BAD_REQUEST, ex.getMessage());
